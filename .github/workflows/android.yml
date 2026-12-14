@@ -1,0 +1,73 @@
+name: android
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: restore signing key
+        # The keystore and its passwords live in the repo's secrets, never in a
+        # commit. Without them the build still runs and signs with the debug
+        # key, which is what a plain clone of this repo gets.
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEY_PROPERTIES: ${{ secrets.KEY_PROPERTIES }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > android/app/clone-release.jks
+            printf '%s\n' "$KEY_PROPERTIES" > android/key.properties
+          fi
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter analyze --no-fatal-infos --no-fatal-warnings
+      - name: build release apk
+        # Only the two ABIs a real phone has. The commit is stamped into the
+        # binary so a published APK can be tied back to the code it came from.
+        run: |
+          attempt() {
+            flutter build apk --release \
+              --target-platform android-arm,android-arm64 \
+              --dart-define=CLONE_BUILD="$(git rev-parse --short HEAD)"
+          }
+          # Shared runners get rate limited by Maven Central (HTTP 429) often
+          # enough that one red run in a night is normal. One paused retry turns
+          # that into a build instead of a failure.
+          if ! attempt; then
+            echo "first attempt failed, retrying in 45 seconds"
+            sleep 45
+            attempt
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: design-clone-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+      - name: publish release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp build/app/outputs/flutter-apk/app-release.apk clone.apk
+          tag="apk-$(git rev-parse --short HEAD)"
+          gh release delete "$tag" --yes --cleanup-tag || true
+          gh release create "$tag" clone.apk --prerelease \
+            --title "design clone $tag" \
+            --notes "Automatic build from ${{ github.sha }}"
+          gh release delete apk-latest --yes --cleanup-tag || true
+          gh release create apk-latest clone.apk --prerelease \
+            --title "design clone APK" \
+            --notes "Automatic build from ${{ github.sha }}"
